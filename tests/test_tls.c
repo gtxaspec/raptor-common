@@ -188,9 +188,57 @@ TEST read_deadline(void)
     PASS();
 }
 
+/* Handshakes on several threads share one server context */
+struct side {
+    rss_tls_ctx_t *ctx;
+    int fd;
+    int ok;
+};
+
+static void *server_side(void *arg)
+{
+    struct side *sd = arg;
+    rss_tls_conn_t *c = rss_tls_accept(sd->ctx, sd->fd, 5000);
+    char buf[8];
+    sd->ok = c && rss_tls_read(c, buf, sizeof(buf)) == 5;
+    if (c)
+        rss_tls_close(c);
+    shutdown(sd->fd, SHUT_RDWR);
+    return NULL;
+}
+
+TEST concurrent_handshakes(void)
+{
+    rss_tls_ctx_t *ctx = server_ctx();
+    ASSERT(ctx);
+    enum { N = 4 };
+    int sv[N][2];
+    struct client cl[N];
+    struct side sd[N];
+    pthread_t tc[N], ts[N];
+    for (int i = 0; i < N; i++) {
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv[i]));
+        cl[i] = (struct client){.fd = sv[i][1], .send = "hello"};
+        sd[i] = (struct side){.ctx = ctx, .fd = sv[i][0]};
+        pthread_create(&tc[i], NULL, client_thread, &cl[i]);
+        pthread_create(&ts[i], NULL, server_side, &sd[i]);
+    }
+    int ok = 0;
+    for (int i = 0; i < N; i++) {
+        pthread_join(ts[i], NULL);
+        pthread_join(tc[i], NULL);
+        close(sv[i][0]);
+        close(sv[i][1]);
+        ok += sd[i].ok;
+    }
+    ASSERT_EQ(N, ok);
+    PASS();
+}
+
 SUITE(tls_suite)
 {
     RUN_TEST(accept_drip_is_bounded);
     RUN_TEST(accept_and_read);
     RUN_TEST(read_deadline);
+    RUN_TEST(concurrent_handshakes);
 }
