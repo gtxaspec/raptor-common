@@ -9,6 +9,9 @@ extern SUITE(sei_suite);
 extern SUITE(jpeg_suite);
 extern SUITE(aac_suite);
 extern SUITE(ts_suite);
+#ifdef RSS_HAS_TLS
+extern SUITE(tls_suite);
+#endif
 
 GREATEST_MAIN_DEFS();
 
@@ -24,5 +27,8 @@ int main(int argc, char **argv)
     RUN_SUITE(jpeg_suite);
     RUN_SUITE(aac_suite);
     RUN_SUITE(ts_suite);
+#ifdef RSS_HAS_TLS
+    RUN_SUITE(tls_suite);
+#endif
     GREATEST_MAIN_END();
 }

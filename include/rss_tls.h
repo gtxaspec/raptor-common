@@ -12,6 +12,7 @@
 #define RSS_TLS_H
 
 #include <stddef.h>
+#include <stdint.h>
 #include <sys/types.h>
 
 typedef struct rss_tls_ctx rss_tls_ctx_t;
@@ -34,7 +35,7 @@ void rss_tls_free(rss_tls_ctx_t *ctx);
 /*
  * Perform TLS handshake on an accepted TCP socket.
  * Returns a TLS connection on success, NULL on failure (fd is NOT closed).
- * Timeout in milliseconds for the handshake (0 = blocking).
+ * Timeout in milliseconds for the whole handshake (0 = blocking).
  */
 rss_tls_conn_t *rss_tls_accept(rss_tls_ctx_t *ctx, int fd, int timeout_ms);
 
@@ -56,8 +57,15 @@ void rss_tls_client_free(rss_tls_client_ctx_t *ctx);
  * hostname is used for SNI. Returns a TLS connection on success,
  * NULL on failure (fd is NOT closed).
  */
-rss_tls_conn_t *rss_tls_connect(rss_tls_client_ctx_t *ctx, int fd,
-                                const char *hostname, int timeout_ms);
+rss_tls_conn_t *rss_tls_connect(rss_tls_client_ctx_t *ctx, int fd, const char *hostname,
+                                int timeout_ms);
+
+/*
+ * Bound every later read and write on the connection by an absolute
+ * deadline (rss_timestamp_us() clock); 0 removes it. Without one a read
+ * waits up to 5 s per record and a write until the peer takes the data.
+ */
+void rss_tls_set_deadline(rss_tls_conn_t *conn, int64_t deadline_us);
 
 /*
  * Close and free a TLS connection. Does NOT close the underlying fd.

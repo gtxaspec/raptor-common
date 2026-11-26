@@ -18,6 +18,7 @@
 #include <mbedtls/pk.h>
 #include <mbedtls/error.h>
 #include <mbedtls/net_sockets.h>
+#include <stdbool.h>
 
 struct rss_tls_ctx {
     mbedtls_ssl_config conf;
@@ -30,13 +31,35 @@ struct rss_tls_ctx {
 struct rss_tls_conn {
     mbedtls_ssl_context ssl;
     int fd;
+    int64_t deadline_us; /* monotonic; 0 = none */
 };
+
+/* Per-read wait when no deadline is set. Set once on the server config:
+ * setting it per connection on the shared config raced between threads. */
+#define RSS_TLS_READ_TIMEOUT_MS 5000
+
+/* Milliseconds to wait: the per-read wait (-1 = forever) capped by what is
+ * left of the connection's deadline; 0 once the deadline has passed. */
+static int wait_ms(const rss_tls_conn_t *conn, int per_read_ms)
+{
+    if (!conn->deadline_us)
+        return per_read_ms;
+    int64_t left = (conn->deadline_us - rss_timestamp_us()) / 1000;
+    if (left <= 0)
+        return 0;
+    return (per_read_ms >= 0 && per_read_ms < left) ? per_read_ms : (int)left;
+}
+
+static bool deadline_passed(const rss_tls_conn_t *conn)
+{
+    return conn->deadline_us && rss_timestamp_us() >= conn->deadline_us;
+}
 
 /* BIO callbacks for socket I/O */
 
 static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
+    int fd = ((rss_tls_conn_t *)ctx)->fd;
     ssize_t ret;
     do {
         ret = write(fd, buf, len);
@@ -51,7 +74,7 @@ static int bio_send(void *ctx, const unsigned char *buf, size_t len)
 
 static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 {
-    int fd = *(int *)ctx;
+    int fd = ((rss_tls_conn_t *)ctx)->fd;
     ssize_t ret;
     do {
         ret = read(fd, buf, len);
@@ -68,11 +91,13 @@ static int bio_recv(void *ctx, unsigned char *buf, size_t len)
 
 static int bio_recv_timeout(void *ctx, unsigned char *buf, size_t len, uint32_t timeout)
 {
-    int fd = *(int *)ctx;
-    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    rss_tls_conn_t *conn = ctx;
+    struct pollfd pfd = {.fd = conn->fd, .events = POLLIN};
     int ret;
     do {
-        ret = poll(&pfd, 1, timeout);
+        if (deadline_passed(conn))
+            return MBEDTLS_ERR_SSL_TIMEOUT;
+        ret = poll(&pfd, 1, wait_ms(conn, timeout ? (int)timeout : -1));
     } while (ret < 0 && errno == EINTR);
     if (ret <= 0)
         return MBEDTLS_ERR_SSL_TIMEOUT;
@@ -120,6 +145,7 @@ rss_tls_ctx_t *rss_tls_init(const char *cert_path, const char *key_path)
         goto fail;
 
     mbedtls_ssl_conf_rng(&ctx->conf, mbedtls_ctr_drbg_random, &ctx->ctr_drbg);
+    mbedtls_ssl_conf_read_timeout(&ctx->conf, RSS_TLS_READ_TIMEOUT_MS);
 
     ret = mbedtls_ssl_conf_own_cert(&ctx->conf, &ctx->cert, &ctx->key);
     if (ret != 0)
@@ -155,12 +181,9 @@ rss_tls_conn_t *rss_tls_accept(rss_tls_ctx_t *ctx, int fd, int timeout_ms)
         return NULL;
 
     conn->fd = fd;
+    /* The timeout bounds the whole handshake, not each read of it */
+    conn->deadline_us = timeout_ms > 0 ? rss_timestamp_us() + (int64_t)timeout_ms * 1000 : 0;
     mbedtls_ssl_init(&conn->ssl);
-
-    /* Always set timeout (0 = no timeout). Must be set before ssl_setup
-     * since mbedTLS copies the config. Unconditional to prevent stale
-     * timeout from a previous connection leaking into the next one. */
-    mbedtls_ssl_conf_read_timeout(&ctx->conf, timeout_ms);
 
     int ret = mbedtls_ssl_setup(&conn->ssl, &ctx->conf);
     if (ret != 0) {
@@ -169,22 +192,34 @@ rss_tls_conn_t *rss_tls_accept(rss_tls_ctx_t *ctx, int fd, int timeout_ms)
         return NULL;
     }
 
-    mbedtls_ssl_set_bio(&conn->ssl, &conn->fd, bio_send, bio_recv, bio_recv_timeout);
+    mbedtls_ssl_set_bio(&conn->ssl, conn, bio_send, bio_recv, bio_recv_timeout);
 
-    /* Handshake loop — not a busy-wait because bio_recv_timeout uses poll()
-     * and bio_send blocks on the blocking socket used by all callers. */
     while ((ret = mbedtls_ssl_handshake(&conn->ssl)) != 0) {
-        if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            char errbuf[128];
-            mbedtls_strerror(ret, errbuf, sizeof(errbuf));
-            RSS_DEBUG("TLS accept handshake failed: %s", errbuf);
-            mbedtls_ssl_free(&conn->ssl);
-            free(conn);
-            return NULL;
+        if ((ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) &&
+            !deadline_passed(conn)) {
+            /* Wait for the socket: on a non-blocking one this loop would spin */
+            struct pollfd pfd = {.fd = fd,
+                                 .events = ret == MBEDTLS_ERR_SSL_WANT_READ ? POLLIN : POLLOUT};
+            poll(&pfd, 1, wait_ms(conn, RSS_TLS_READ_TIMEOUT_MS));
+            continue;
         }
+        if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE)
+            ret = MBEDTLS_ERR_SSL_TIMEOUT;
+        char errbuf[128];
+        mbedtls_strerror(ret, errbuf, sizeof(errbuf));
+        RSS_DEBUG("TLS accept handshake failed: %s", errbuf);
+        mbedtls_ssl_free(&conn->ssl);
+        free(conn);
+        return NULL;
     }
 
+    conn->deadline_us = 0;
     return conn;
+}
+
+void rss_tls_set_deadline(rss_tls_conn_t *conn, int64_t deadline_us)
+{
+    conn->deadline_us = deadline_us;
 }
 
 void rss_tls_close(rss_tls_conn_t *conn)
@@ -214,7 +249,8 @@ ssize_t rss_tls_write(rss_tls_conn_t *conn, const void *buf, size_t len)
     while (written < len) {
         int ret = mbedtls_ssl_write(&conn->ssl, p + written, len - written);
         if (ret < 0) {
-            if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ) {
+            if ((ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ) &&
+                !deadline_passed(conn)) {
                 /* Retry with same args (written not advanced) — satisfies
                  * mbedTLS requirement to retry WANT_* with identical pointer
                  * and length so buffered partial records can be flushed. */
@@ -333,7 +369,7 @@ rss_tls_conn_t *rss_tls_connect(rss_tls_client_ctx_t *ctx, int fd, const char *h
         return NULL;
     }
 
-    mbedtls_ssl_set_bio(&conn->ssl, &conn->fd, bio_send, bio_recv, bio_recv_timeout);
+    mbedtls_ssl_set_bio(&conn->ssl, conn, bio_send, bio_recv, bio_recv_timeout);
 
     while ((ret = mbedtls_ssl_handshake(&conn->ssl)) != 0) {
         if (ret != MBEDTLS_ERR_SSL_WANT_READ && ret != MBEDTLS_ERR_SSL_WANT_WRITE) {
