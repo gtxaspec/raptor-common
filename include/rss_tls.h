@@ -78,7 +78,10 @@ void rss_tls_close(rss_tls_conn_t *conn);
 ssize_t rss_tls_read(rss_tls_conn_t *conn, void *buf, size_t len);
 
 /*
- * Write to TLS connection. Returns bytes written, -1 on error.
+ * Write to TLS connection. Returns the bytes written (all of len unless a
+ * deadline cut it short), or -1: with errno EAGAIN when the deadline came
+ * before any byte was taken (try again later with the same buffer), and
+ * any other errno for a failed connection.
  */
 ssize_t rss_tls_write(rss_tls_conn_t *conn, const void *buf, size_t len);
 

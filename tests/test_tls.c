@@ -10,6 +10,8 @@
 #include <mbedtls/entropy.h>
 #include <mbedtls/net_sockets.h>
 #include <mbedtls/ssl.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -188,6 +190,43 @@ TEST read_deadline(void)
     PASS();
 }
 
+/* A write that reaches its deadline with nothing taken says so with EAGAIN,
+ * the way a non-blocking write() would: callers keep such a client */
+TEST write_deadline_is_eagain(void)
+{
+    rss_tls_ctx_t *ctx = server_ctx();
+    ASSERT(ctx);
+    int sv[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sv));
+    int small = 4096;
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &small, sizeof(small));
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &small, sizeof(small));
+    struct client cl = {.fd = sv[1], .send = NULL}; /* handshakes, then never reads */
+    pthread_t t;
+    pthread_create(&t, NULL, client_thread, &cl);
+    rss_tls_conn_t *c = rss_tls_accept(ctx, sv[0], 3000);
+    ASSERT(c);
+    fcntl(sv[0], F_SETFL, fcntl(sv[0], F_GETFL) | O_NONBLOCK);
+
+    static char chunk[16384];
+    ssize_t n = 1;
+    int err = 0, rounds = 0;
+    while (n > 0 && rounds++ < 200) {
+        rss_tls_set_deadline(c, rss_timestamp_us());
+        errno = EBADF; /* anything but EAGAIN */
+        n = rss_tls_write(c, chunk, sizeof(chunk));
+        err = errno;
+    }
+    rss_tls_close(c);
+    shutdown(sv[0], SHUT_RDWR);
+    close(sv[0]);
+    pthread_join(t, NULL);
+    close(sv[1]);
+    ASSERT_EQ(-1, n);
+    ASSERT_EQ_FMT(EAGAIN, err, "%d");
+    PASS();
+}
+
 /* Handshakes on several threads share one server context */
 struct side {
     rss_tls_ctx_t *ctx;
@@ -241,4 +280,5 @@ SUITE(tls_suite)
     RUN_TEST(accept_and_read);
     RUN_TEST(read_deadline);
     RUN_TEST(concurrent_handshakes);
+    RUN_TEST(write_deadline_is_eagain);
 }

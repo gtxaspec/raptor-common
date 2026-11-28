@@ -261,7 +261,13 @@ ssize_t rss_tls_write(rss_tls_conn_t *conn, const void *buf, size_t len)
                 poll(&pfd, 1, 100);
                 continue;
             }
-            return written > 0 ? (ssize_t)written : -1;
+            if (written > 0)
+                return (ssize_t)written;
+            /* Stopped at the deadline with nothing taken: report it as a
+             * non-blocking write would, whatever the TLS layer left behind */
+            if (ret == MBEDTLS_ERR_SSL_WANT_WRITE || ret == MBEDTLS_ERR_SSL_WANT_READ)
+                errno = EAGAIN;
+            return -1;
         }
         written += ret;
     }
